@@ -433,7 +433,7 @@ pub fn build_registry_supply(plugins: &[(u16, u8, &str)]) -> Vec<u8> {
     w.put_u8(REGISTRY_SUB_SUPPLY);
     // A minimal but valid manifest: core ids with their dedicated channels.
     // The client resolves handlers by channel, so an empty supply is also tolerated.
-    w.put_u16(plugins.len() as u16);
+    w.put_u16(u16::try_from(plugins.len()).unwrap_or(u16::MAX));
     for (id, channel, name) in plugins {
         w.put_u16(*id);
         w.put_u8(1); // version
@@ -1007,9 +1007,10 @@ mod tests {
         let (net_id, ready) = parse_preload_ready(&w.into_vec()).unwrap();
         assert_eq!(net_id, "world-1");
         assert!(ready);
-        let spawn = build_spawn_preloaded("world-1", 0);
+        let spawn = build_spawn_preloaded("world-1", 1);
         let mut r = Reader::new(&spawn);
         assert_eq!(r.get_string().unwrap(), "world-1");
+        assert_eq!(r.get_u8().unwrap(), 1, "protocol 59 swap byte");
     }
 
     #[test]

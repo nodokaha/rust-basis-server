@@ -586,6 +586,10 @@ pub struct Server {
     preload_sessions: HashMap<String, PreloadSession>,
     next_net_id: u16,
     network_id_counter: i32,
+    /// Test-only capture of outgoing datagrams, so unit tests do not need a real UDP path
+    /// (some sandboxes forbid UDP send entirely, which otherwise fails layout tests).
+    #[cfg(test)]
+    test_outbox: std::sync::Mutex<Vec<(SocketAddr, Vec<u8>)>>,
 }
 
 impl Server {
@@ -737,6 +741,8 @@ impl Server {
             preload_sessions: HashMap::new(),
             next_net_id: 1,
             network_id_counter: -1,
+            #[cfg(test)]
+            test_outbox: std::sync::Mutex::new(Vec::new()),
         };
         if !server.config.initial_world_url.is_empty() {
             let net_id = "world-initial".to_string();
@@ -4892,6 +4898,14 @@ impl Server {
     }
 
     fn send_raw(&self, data: &[u8], addr: SocketAddr) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            self.test_outbox
+                .lock()
+                .unwrap()
+                .push((addr, data.to_vec()));
+        }
+        #[cfg(not(test))]
         self.socket.send_to(data, addr).map_err(|e| e.to_string())?;
         self.stats.tx_packets.fetch_add(1, Ordering::Relaxed);
         self.stats
@@ -5231,6 +5245,10 @@ pub fn run(config: ServerConfig) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    fn drain_outbox(server: &Server) -> Vec<(SocketAddr, Vec<u8>)> {
+        std::mem::take(&mut *server.test_outbox.lock().unwrap())
+    }
+
     #[test]
     fn admins_xml_parses_string_array() {
         let parsed = parse_admins_xml(
@@ -5261,18 +5279,17 @@ mod tests {
             ..ServerConfig::default()
         };
         let mut server = Server::bind(config).unwrap();
-        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
-        let addr = client.local_addr().unwrap();
+        let addr: SocketAddr = "127.0.0.1:4242".parse().unwrap();
         let mut query = vec![0u8; SERVER_INFO_MIN_REQUEST_BYTES];
         query[..4].copy_from_slice(&SERVER_INFO_QUERY_MAGIC.to_le_bytes());
         query[4..6].copy_from_slice(&SERVER_INFO_PROTOCOL_VERSION.to_le_bytes());
         query[6..8].copy_from_slice(&0x1234u16.to_le_bytes());
         server.handle_datagram(&query, addr).unwrap();
-        let mut buf = [0u8; 512];
-        let (len, _) = client.recv_from(&mut buf).unwrap();
+        let sent = drain_outbox(&server);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, addr);
+        let buf = &sent[0].1;
+        let len = buf.len();
         assert_eq!(
             u32::from_le_bytes(buf[0..4].try_into().unwrap()),
             SERVER_INFO_RESPONSE_MAGIC
@@ -5290,8 +5307,10 @@ mod tests {
         wrapped[5..7].copy_from_slice(&SERVER_INFO_PROTOCOL_VERSION.to_le_bytes());
         wrapped[7..9].copy_from_slice(&0x5678u16.to_le_bytes());
         server.handle_datagram(&wrapped, addr).unwrap();
-        let mut buf2 = [0u8; 512];
-        let (len2, _) = client.recv_from(&mut buf2).unwrap();
+        let sent = drain_outbox(&server);
+        assert_eq!(sent.len(), 1);
+        let buf2 = &sent[0].1;
+        let len2 = buf2.len();
         assert_eq!(buf2[0] & 0x1F, 8);
         assert_eq!(
             u32::from_le_bytes(buf2[1..5].try_into().unwrap()),
@@ -5418,11 +5437,7 @@ mod tests {
             ..ServerConfig::default()
         };
         let mut server = Server::bind(config).unwrap();
-        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
-        let addr = client.local_addr().unwrap();
+        let addr: SocketAddr = "127.0.0.1:4243".parse().unwrap();
 
         let mut peer = Peer::new(addr, 1, 0, 0, -1);
         peer.authenticated = true;
@@ -5441,15 +5456,21 @@ mod tests {
         });
         server.handle_load_resource(addr, &load).unwrap();
 
-        let mut buf = [0u8; 512];
-        let (len, _) = client.recv_from(&mut buf).unwrap();
+        let sent = drain_outbox(&server);
+        assert_eq!(sent.len(), 1, "expected one echoed load packet");
+        assert_eq!(sent[0].0, addr);
+        let buf = &sent[0].1;
+        let len = buf.len();
         assert!(len > CHANNELED_HEADER, "expected an echoed load packet");
         assert_eq!(buf[3], LOAD_RESOURCE_CHANNEL * 4 + 2);
         assert_eq!(buf[4], 1, "mode-1 world payload");
 
         let unload = build_unload_resource("echo-test");
         server.handle_unload_resource(addr, &unload).unwrap();
-        let (len, _) = client.recv_from(&mut buf).unwrap();
+        let sent = drain_outbox(&server);
+        assert_eq!(sent.len(), 1, "expected one echoed unload packet");
+        let buf = &sent[0].1;
+        let len = buf.len();
         assert!(len > CHANNELED_HEADER, "expected an echoed unload packet");
         assert_eq!(buf[3], UNLOAD_RESOURCE_CHANNEL * 4 + 2);
         assert_eq!(buf[4], 1, "mode-1 world unload");
