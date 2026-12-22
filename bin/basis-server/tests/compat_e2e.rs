@@ -688,7 +688,7 @@ fn health_endpoint_matches_the_csharp_contract() {
         "\"ready\":true",
         "\"visitors\":0",
         "\"capacity\":65535",
-        "\"version\":\"57\"",
+        "\"version\":\"59\"",
         "\"currentTime\":\"",
         "\"startTime\":\"",
         "\"process\":{",
@@ -849,7 +849,7 @@ fn custom_health_path_matches_the_csharp_config_field() {
 
     let status = server.http("GET", "/status", None);
     assert_eq!(status.status, 200);
-    status.assert_contains("\"version\":\"57\"");
+    status.assert_contains("\"version\":\"59\"");
 
     let old_path = server.http("GET", "/health", None);
     assert_eq!(old_path.status, 404);

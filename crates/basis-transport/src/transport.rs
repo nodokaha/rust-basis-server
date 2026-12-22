@@ -1,5 +1,6 @@
 use crate::allowlist::AllowList;
 use crate::bundle_queue::BundleQueue;
+use crate::content_keys;
 use crate::locks::GlobalLocks;
 use crate::moderation::BanStore;
 use crate::mutes::MuteStore;
@@ -189,6 +190,8 @@ fn xml_escape(value: &str) -> String {
 }
 
 struct PreloadSession {
+    swap: u8,
+    moderator: bool,
     mode: u8,
     expected: HashSet<u16>,
     ready: HashSet<u16>,
@@ -564,6 +567,7 @@ pub struct Server {
     info_last_refill: Instant,
     _control: Option<basis_control::ControlServer>,
     p2p: basis_p2p::Broker,
+    content_keys: content_keys::ContentKeys,
     control_players: Arc<Mutex<Vec<basis_control::ControlPlayer>>>,
     health_players: basis_health::Players,
     health_worlds: basis_health::Worlds,
@@ -714,6 +718,7 @@ impl Server {
             info_last_refill: Instant::now(),
             _control: control,
             p2p: basis_p2p::Broker::default(),
+            content_keys: Default::default(),
             control_players,
             health_players,
             health_worlds,
@@ -867,6 +872,8 @@ impl Server {
             self.flush_world_commands();
             self.flush_pending_world_unload();
             self.reap_preload_sessions();
+            let out = self.content_keys.tick(Instant::now());
+            self.send_plugin_messages(out);
             let before_receive = Instant::now();
             let received = self.socket.recv_from(&mut buf);
             let after_receive = Instant::now();
@@ -1129,8 +1136,8 @@ impl Server {
                 return Ok(());
             }
         };
-        if connection.version != PROTOCOL_VERSION && connection.version != LEGACY_PROTOCOL_VERSION {
-            let guidance = if connection.version < PROTOCOL_VERSION {
+        if !(OLDEST_CLIENT_VERSION..=PROTOCOL_VERSION).contains(&connection.version) {
+            let guidance = if connection.version < OLDEST_CLIENT_VERSION {
                 "Update your Basis client to match the server."
             } else {
                 "This server is running an older Basis build than your client."
@@ -1371,7 +1378,15 @@ impl Server {
             });
         }
         self.send_reliable(addr, METADATA_CHANNEL, &metadata)?;
-        self.send_reliable(addr, REGISTRY_CONTROL_CHANNEL, &build_registry_supply())?;
+        self.send_reliable(
+            addr,
+            REGISTRY_CONTROL_CHANNEL,
+            &build_registry_supply(&[(
+                content_keys::MESSAGE_ID,
+                PLUGIN_RELIABLE_CHANNEL,
+                content_keys::MESSAGE_NAME,
+            )]),
+        )?;
         self.send_reliable(
             addr,
             ADMIN_CHANNEL,
@@ -1750,6 +1765,10 @@ impl Server {
                     }
                 }
             }
+            PLUGIN_RELIABLE_CHANNEL => {
+                self.handle_plugin_message(addr, payload);
+                Ok(())
+            }
             REGISTRY_CONTROL_CHANNEL => {
                 if let Some(&sub) = payload.first() {
                     debug!("registry subtype {sub} from {addr}");
@@ -2012,6 +2031,9 @@ impl Server {
     }
 
     fn remove_control_player(&mut self, id: u16) {
+        // Every departure path ends here, so key holders are released here too.
+        let out = self.content_keys.remove_peer(id);
+        self.send_plugin_messages(out);
         self.remove_preload_peer(id);
         if let Ok(mut players) = self.control_players.lock() {
             players.retain(|player| player.id != id);
@@ -2200,7 +2222,7 @@ impl Server {
                     }
                     self.broadcast_reliable_all(LOAD_RESOURCE_CHANNEL, &payload);
                     if strategy == 2 {
-                        self.start_preload(&net_id, 1);
+                        self.start_preload(&net_id, 1, 0, false);
                     }
                 }
                 basis_health::WorldCommand::Unload { net_id } => {
@@ -2271,7 +2293,7 @@ impl Server {
                         &build_admin_message(ADMIN_MESSAGE_ALL, &announce),
                     );
                     if strategy == 2 {
-                        self.start_preload(&net_id, 1);
+                        self.start_preload(&net_id, 1, 0, false);
                     } else if delay_seconds == 0 {
                         self.unload_worlds(&old_ids);
                     } else {
@@ -2346,6 +2368,45 @@ impl Server {
             .unwrap_or(false)
     }
 
+    fn handle_plugin_message(&mut self, from: SocketAddr, payload: &[u8]) {
+        let Some(peer_id) = self
+            .peers
+            .get(&from)
+            .filter(|peer| peer.authenticated)
+            .map(|peer| peer.id)
+        else {
+            return;
+        };
+        if payload.len() < 2 || payload[..2] != content_keys::MESSAGE_ID.to_le_bytes() {
+            return;
+        }
+        let connected = self
+            .peers
+            .values()
+            .filter(|peer| peer.authenticated)
+            .map(|peer| peer.id)
+            .collect();
+        let out = self
+            .content_keys
+            .handle(peer_id, &payload[2..], &connected, Instant::now());
+        self.send_plugin_messages(out);
+    }
+
+    fn send_plugin_messages(&mut self, messages: content_keys::Outbox) {
+        for (peer_id, message) in messages {
+            let target = self
+                .peers
+                .values()
+                .find(|peer| peer.authenticated && peer.id == peer_id)
+                .map(|peer| peer.endpoint);
+            if let Some(addr) = target {
+                if let Err(e) = self.send_reliable(addr, PLUGIN_RELIABLE_CHANNEL, &message) {
+                    debug!("content key send to {peer_id} failed: {e}");
+                }
+            }
+        }
+    }
+
     fn handle_load_resource(&mut self, from: SocketAddr, payload: &[u8]) -> Result<(), String> {
         let Ok((mode, object)) = parse_resource_id(payload) else {
             warn!(
@@ -2384,6 +2445,11 @@ impl Server {
             return Ok(());
         }
         info!("Adding Object {object}");
+        let stamped = match self.peers.get(&from) {
+            Some(peer) => content_keys::stamp_load_resource(payload, peer.id),
+            None => payload.to_vec(),
+        };
+        let payload = stamped.as_slice();
         let mut synchronized = None;
         let mut active = true;
         if let Ok(summary) = parse_resource_summary(payload) {
@@ -2401,8 +2467,15 @@ impl Server {
                     });
                 }
             }
-            if summary.strategy == 2 {
-                synchronized = Some((summary.id, summary.mode));
+            // 2 = synchronized, 4 = and clear all, 5 = and keep all.
+            let swap = match summary.strategy {
+                2 => Some(0),
+                4 => Some(1),
+                5 => Some(2),
+                _ => None,
+            };
+            if let Some(swap) = swap {
+                synchronized = Some((summary.id, summary.mode, swap));
             }
         } else {
             warn!("[LoadResource] summary parse failed from {from}: mode={mode} id={object}");
@@ -2414,8 +2487,9 @@ impl Server {
         // which includes the creator. The requesting client only spawns from the echoed
         // LoadResource message; excluding the sender leaves the creator with nothing.
         self.broadcast_reliable_all(LOAD_RESOURCE_CHANNEL, payload);
-        if let Some((net_id, mode)) = synchronized {
-            self.start_preload(&net_id, mode);
+        if let Some((net_id, mode, swap)) = synchronized {
+            let moderator = self.peer_has_permission(from, "basis.protection");
+            self.start_preload(&net_id, mode, swap, moderator);
         }
         Ok(())
     }
@@ -2435,7 +2509,7 @@ impl Server {
         Ok(())
     }
 
-    fn start_preload(&mut self, net_id: &str, mode: u8) {
+    fn start_preload(&mut self, net_id: &str, mode: u8, swap: u8, moderator: bool) {
         let expected: HashSet<u16> = self
             .peers
             .values()
@@ -2443,13 +2517,18 @@ impl Server {
             .map(|peer| peer.id)
             .collect();
         if expected.is_empty() {
-            self.broadcast_reliable_all(SPAWN_PRELOADED_CHANNEL, &build_spawn_preloaded(net_id));
+            self.broadcast_reliable_all(
+                SPAWN_PRELOADED_CHANNEL,
+                &build_spawn_preloaded(net_id, swap),
+            );
             return;
         }
         self.preload_sessions.insert(
             net_id.to_string(),
             PreloadSession {
                 mode,
+                swap,
+                moderator,
                 expected,
                 ready: HashSet::new(),
                 failed: HashSet::new(),
@@ -2483,7 +2562,24 @@ impl Server {
         let Some(session) = self.preload_sessions.remove(net_id) else {
             return;
         };
-        if session.mode == 1 {
+        if session.swap == 1 {
+            // C# `UnloadAllContent`: non-moderators cannot clear protected content. Creator
+            // identity is not tracked here, so the removal lock keeps everything.
+            let removal_locked = self.locks.content_removal && !session.moderator;
+            let old_ids: Vec<String> = self
+                .resources
+                .iter()
+                .filter(|(id, payload)| {
+                    *id != net_id
+                        && !removal_locked
+                        && parse_resource_summary(payload).is_ok_and(|summary| {
+                            summary.mode <= 1 && (session.moderator || !summary.admin_locked)
+                        })
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            self.unload_worlds(&old_ids);
+        } else if session.swap == 0 && session.mode == 1 {
             let old_ids: Vec<String> = self
                 .resources
                 .iter()
@@ -2495,7 +2591,10 @@ impl Server {
                 .collect();
             self.unload_worlds(&old_ids);
         }
-        self.broadcast_reliable_all(SPAWN_PRELOADED_CHANNEL, &build_spawn_preloaded(net_id));
+        self.broadcast_reliable_all(
+            SPAWN_PRELOADED_CHANNEL,
+            &build_spawn_preloaded(net_id, session.swap),
+        );
     }
 
     fn reap_preload_sessions(&mut self) {
