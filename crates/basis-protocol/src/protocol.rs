@@ -1,8 +1,9 @@
 use basis_wire::wire::{Reader, WireError, WireResult, Writer};
 use ed25519_dalek::VerifyingKey;
 
-pub const PROTOCOL_VERSION: u16 = 57;
-pub const LEGACY_PROTOCOL_VERSION: u16 = 55;
+pub const PROTOCOL_VERSION: u16 = 59;
+/// C# `OldestClientVersion`: 57 and older still put unlock passwords in records.
+pub const OLDEST_CLIENT_VERSION: u16 = 58;
 pub const SERVER_INFO_QUERY_MAGIC: u32 = 0xBA51_5101;
 pub const SERVER_INFO_RESPONSE_MAGIC: u32 = 0xBA51_5102;
 pub const SERVER_INFO_PROTOCOL_VERSION: u16 = 1;
@@ -59,6 +60,7 @@ pub const LARGE_AVATAR_HIGH_ADDITIONAL_CHANNEL: u8 = 48;
 pub const VOICE_LARGE_CHANNEL: u8 = 40;
 pub const COMPRESSED_AVATAR_BUNDLE_CHANNEL: u8 = 52;
 pub const REGISTRY_CONTROL_CHANNEL: u8 = 60;
+pub const PLUGIN_RELIABLE_CHANNEL: u8 = 61;
 
 pub const REGISTRY_SUB_SUPPLY: u8 = 0;
 pub const REGISTRY_SUB_SUBSCRIBE: u8 = 1;
@@ -426,12 +428,19 @@ pub fn build_server_metadata_with_permissions(
     w.into_vec()
 }
 
-pub fn build_registry_supply() -> Vec<u8> {
+pub fn build_registry_supply(plugins: &[(u16, u8, &str)]) -> Vec<u8> {
     let mut w = Writer::new();
     w.put_u8(REGISTRY_SUB_SUPPLY);
     // A minimal but valid manifest: core ids with their dedicated channels.
     // The client resolves handlers by channel, so an empty supply is also tolerated.
-    w.put_u16(0);
+    w.put_u16(u16::try_from(plugins.len()).unwrap_or(u16::MAX));
+    for (id, channel, name) in plugins {
+        w.put_u16(*id);
+        w.put_u8(1); // version
+        w.put_u8(*channel);
+        w.put_u8(1); // Multiplexed
+        w.put_string(name);
+    }
     w.into_vec()
 }
 
@@ -578,9 +587,10 @@ pub fn parse_preload_ready(data: &[u8]) -> WireResult<(String, bool)> {
     Ok((net_id, ready))
 }
 
-pub fn build_spawn_preloaded(net_id: &str) -> Vec<u8> {
+pub fn build_spawn_preloaded(net_id: &str, swap: u8) -> Vec<u8> {
     let mut w = Writer::new();
     w.put_string(net_id);
+    w.put_u8(swap);
     w.into_vec()
 }
 
@@ -997,9 +1007,10 @@ mod tests {
         let (net_id, ready) = parse_preload_ready(&w.into_vec()).unwrap();
         assert_eq!(net_id, "world-1");
         assert!(ready);
-        let spawn = build_spawn_preloaded("world-1");
+        let spawn = build_spawn_preloaded("world-1", 1);
         let mut r = Reader::new(&spawn);
         assert_eq!(r.get_string().unwrap(), "world-1");
+        assert_eq!(r.get_u8().unwrap(), 1, "protocol 59 swap byte");
     }
 
     #[test]
