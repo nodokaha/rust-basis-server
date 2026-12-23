@@ -4900,10 +4900,7 @@ impl Server {
     fn send_raw(&self, data: &[u8], addr: SocketAddr) -> Result<(), String> {
         #[cfg(test)]
         {
-            self.test_outbox
-                .lock()
-                .unwrap()
-                .push((addr, data.to_vec()));
+            self.test_outbox.lock().unwrap().push((addr, data.to_vec()));
         }
         #[cfg(not(test))]
         self.socket.send_to(data, addr).map_err(|e| e.to_string())?;
